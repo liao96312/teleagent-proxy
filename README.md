@@ -188,20 +188,26 @@ POST /superCowork/sapi/api/v1/chat/completions
 Authorization: Bearer sk-xxxxxxxx            # 通道密钥(内嵌固定)
 X-Route-Target: ops-gateway
 X-Token: <tenant>:<JWT>                      # 登录令牌
-X-App-Version: 2.5.0
-X-Device-Os / X-Device-Os-Version
-X-Superagent-Device-Id / Install-Id
+X-App-Version: <安装版本，自动探测>          # 例 2.5.2
+X-Session-Id / X-Teleai-Root-Session-Id      # 同一对话同值（作用域见 §2.7）
+X-Message-Id: msg_<12hex><14base62>          # 同一轮 agent loop 同值（含工具循环/重试）
+X-Request-Id: <UUIDv7>                       # 每次 HTTP 发送都新
+X-Superagent-Device-Id / Install-Id          # 来自 app-auth/device-meta.json
 X-Superagent-Timestamp: <10位秒>
 X-Superagent-Nonce: <UUID>
 X-Superagent-Sign-Version: v1
 X-Superagent-Signature: <64位hex>
-X-Teleai-Client-Type: desktop / X-Teleai-Run-Unit-Type: agent_loop
+X-Teleai-Client-Type: desktop / X-Teleai-Run-Unit-Type: agent_loop|tool_call
+X-Teleai-Upstream-Request-Id: <UUID>
 User-Agent: super-agent/1.0
 ```
+> 注：**不要**发 `X-Device-Os` / `X-Device-Os-Version`（内核不发，旧 Node 版发过，已修）。
+> 生图端点另有一套：`User-Agent` 为 Go 默认（`Go-http-client/1.1`），且不带 `Authorization`/`Accept`/`Cache-Control`/`Connection`。
 
 ### 2.5 注意事项
 - **不要**用错误签名反复试探网关 —— 会触发风控（`40105 疑似攻击` → `40109 封号`）。这是本仓库作者踩过的坑。
-- `token.json` 有效期约 3~4 天，shim 会在 401/403 时自动重新解密；token 彻底过期需重开 App 登录。
+  现在 shim 自己也会守这条线：见 §2.7 的风险停止。
+- `token.json` 有效期约 3~4 天；**只有** token 文件真的读出了不同的 token 时 shim 才重发一次请求；token 彻底过期需重开 App 登录。
 
 ### 2.6 ★ 想要传输层也像 App？用 Go 版（推荐）
 
@@ -225,6 +231,50 @@ Go 版比 Node 版多这几件事：
 
 完整对比与原理见 [`docs/wire-fidelity.md`](docs/wire-fidelity.md)。
 Node 版保留作为“不想装 Go”时的备选（头已对齐，但会话 ID 为合成、TLS 指纹不同）。
+
+### 2.7 指纹分层与作用域（方案 A 的「客户端指纹」）
+
+参照 [`workbuddy2api-panel`](https://github.com/linguo2625469/workbuddy2api-panel) 的指纹纪律，把每个标识的
+生命周期写成一张表，并用测试锁死（详细分析与取舍见 [`docs/fingerprint-hardening.md`](docs/fingerprint-hardening.md)）：
+
+| 层 | 字段 | 生命周期 | 取值 |
+|---|---|---|---|
+| L0 设备 | `X-Superagent-Device-Id` / `-Install-Id` | 安装级 | `app-auth/device-meta.json` 真值 |
+| L1 版本 | `X-App-Version` | 安装级 | 自 `<dataDir>/logs/main-<ver>.log` 探测，`TA_APP_VERSION` 可覆盖 |
+| L2 会话 | `X-Session-Id` = `X-Teleai-Root-Session-Id` | 一个对话 | 客户端 `X-TA-Session-Id` > body `conversation_id` > 盐派生（system + 首条 user） |
+| L3 轮次 | `X-Message-Id` **与 `X-Request-Id`** | 一次用户发送（整轮 agent loop） | 客户端 `X-TA-Turn-Id` > 盐派生（会话键 + 最后一条 user 消息） |
+| L4 每次发送 | `X-Superagent-Nonce` / `-Timestamp` / `-Signature` / `X-Teleai-Upstream-Request-Id` | 每次 HTTP 发送 | 每次新建 |
+
+> 这个分层是 **2026-10-06 真机拦截实测**的（App 2.5.2，同一会话两个对话轮 × 每轮 2 次模型调用）：
+> 同一轮内 4 次请求的 `X-Message-Id` 与 `X-Request-Id` 逐字相同，只有 nonce/时间戳/签名/Upstream-Request-Id 在变。
+> 完整记录（含 body 字段集与两个 hop 的 TLS 对比）见 [`docs/fingerprint-hardening.md`](docs/fingerprint-hardening.md) §8。
+
+配套的三件事：
+
+1. **body 形状归一化**：键序对齐内核的 `json.Marshal(map)`（字母序），并**补齐内核真实发的那组字段**——
+   `stream:true` / `stream_options:{include_usage:true}` / `tool_stream:true`（有 tools 再补 `tool_choice:"auto"`），
+   删掉内核从不发的 `store`/`prompt_cache_key`/`prompt_cache_retention`（`TA_BODY_DROP_KEYS` 可改）；
+   另做 `max_completion_tokens→max_tokens`、`developer→system`、`image_url` 字符串→对象、模型名限内核别名空间。
+   每次首次见到新的字段集合会打印一行**字段名**（不打印内容），方便与真内核 body 对照。
+2. **出站路径跟随 App**：本机若装了 review-sink（`internal-debug.yaml` 把 `llmBaseUrl` 指到本机），
+   App 的真实链路是 `内核 → 本机中继(Node) → 云`，云端看到的是 **Node 的 TLS**，不是 Go 的。
+   shim 默认读这个文件并**走同一条中继**（只在「本机回环 + 端口在听」时采用），使云端看到的 TLS/头与 App 一致；
+   `TA_RELAY=0` 或显式 `TA_GATEWAY_URL` 可强制直连。
+3. **拒绝分类与停止规则**：`40105/40109/40301` → 本账号进入本地停止状态（默认 30 分钟）不再打上游；
+   `429` 保留 `Retry-After` 且 shim 不自动重试；`401/403` 只有 token 真的变了才重发一次（复用同一 `X-Message-Id`/`X-Request-Id`）。
+4. **pi 侧注入真实作用域**（可选但推荐）：
+   ```bash
+   cp scripts/pi/teleagent-fingerprint.ts ~/.pi/agent/extensions/   # 然后 /reload
+   ```
+   它把 pi 的「会话 ID」和「一次用户发送」直接告诉 shim（`X-TA-Session-Id` / `X-TA-Turn-Id`），
+   只发往本机 shim、不入上行；非 TeleAgent provider 不会被注入任何头。
+
+验证（全部本地，不发真实上游探测）：
+
+```bash
+cd scripts/go && go test ./...                                        # 含出站头集合==内核25个头、签名独立重算
+node --experimental-strip-types scripts/pi/test-teleagent-fingerprint.mjs
+```
 
 ---
 
@@ -670,6 +720,7 @@ Go 版启动日志长这样：
 | [`local-monitoring.md`](docs/local-monitoring.md) | **TeleAgent 在本机采集/监控了什么**：设备指纹、反调试、内容审核、工具审查、用量上报 |
 | [`ban-analysis-2.md`](docs/ban-analysis-2.md) | **第二次封号分析**：工具调用缺 review、模型消耗=0、标题写死 pi 等硬指纹与对策 |
 | [`wire-fidelity.md`](docs/wire-fidelity.md) | 真机抓取的内核 wire 请求、头差异清单、**Go 版如何对齐传输层**、仍无法伪装的部分 |
+| [`fingerprint-hardening.md`](docs/fingerprint-hardening.md) | **方案 A 指纹精进**：参照项目的指纹纪律、旧代码差异盘点、L0–L4 作用域表、body 归一化、拒绝分类与停止规则、验证方法与「有意不照搬」清单 |
 | [`signature-algorithms.md`](docs/signature-algorithms.md) | **两套签名算法**（云网关两轮 HMAC + 内核本地 `X-SA-*`）逐字段说明 |
 | [`ban-risk.md`](docs/ban-risk.md) | 封号机理、触发因素、规避建议（含真实案例时间线） |
 | [`recon-notes.md`](docs/recon-notes.md) | 逆向过程：二进制地址、内存扫描方法、错误码表 |
@@ -681,12 +732,18 @@ Go 版启动日志长这样：
 | 文件 | 内容 |
 |---|---|
 | `scripts/go/main.go` | **Go 版实现（主推）**：同版本 Go 1.26.5，传输层指纹与内核一致 + 真内核会话 |
+| `scripts/go/fingerprint.go` / `normalize.go` / `transport.go` / `upstream_errors.go` / `relay.go` | 指纹分层与作用域、body 归一化、传输层加固、拒绝分类与停止规则、出站路径跟随 App 中继（见 §2.7 与 [`docs/fingerprint-hardening.md`](docs/fingerprint-hardening.md)） |
+| `scripts/go/*_test.go` | 单元 + 假网关集成测试（出站头集合 == 内核 25 个头、签名独立重算、作用域语义、重发纪律） |
+| `scripts/pi/teleagent-fingerprint.ts` | pi 扩展：注入 `X-TA-Session-Id` / `X-TA-Turn-Id`（只到本机 shim） |
+| `scripts/pi/test-teleagent-fingerprint.mjs` | 上述扩展的行为自测（假的 pi API，不需要 pi 运行） |
 | `scripts/go/build.cmd` | 编译 → `scripts/teleagent-shim.exe` |
 | `scripts/start-shim-go.cmd` | 启动 Go 版（自动取会话密钥） |
 | `scripts/teleagent-shim.js` | Node 版（备选，头已对齐；TLS 指纹不同、会话 ID 为合成） |
 | `scripts/start-shim.cmd` | 启动 Node 版 |
 | `scripts/setup.py` / `setup.cmd` | 一次性：解出 safeStorage AES key → `token.key` |
 | `scripts/scan-gateway-req.py` / `compare-wire.py` | 从进程内存 dump / 对比真实 wire 请求 |
+| `scripts/kernel-wire-dump.py` | 从内核进程内存 dump 出站请求并**结构化**输出（头顺序 + 关键字段 + body 字段名，敏感值打码）—— 真机对齐用 |
+| `scripts/tls-hello-probe.js` | 裸 TCP 抓一个 TLS ClientHello（不完成握手），用于对比两个 hop 的 TLS 指纹 |
 | `scripts/scan-req-body.py` | dump 请求 body 结构与是否带 tools |
 
 **方案 B（走 App 本地 server，可用内核自带工具）**

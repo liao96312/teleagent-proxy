@@ -69,6 +69,19 @@ B 头顺序(25): （完全相同）
 `msg_`/`ses_` 形状相同、`X-Token` 为**同一个 JWT**。
 - **body 里带 `tools`**（OpenAI 风格函数定义，第一个是 `read`）→ 印证网关原生支持工具调用。
 - 请求头里**没有** `X-Device-Os` / `X-Device-Os-Version`。
+- **body 键序 = 字母序**：聊天 body 前缀 `{"max_tokens":65536,"messages":[...],"tools":[...]}`，
+  生图 body 也是 `model → prompt → response_format → seed → sequential_image_generation → size → stream → watermark`
+  —— 都是 Go `json.Marshal(map[string]any)` 的产物。因此 shim 也把出站 body 重新 marshal
+  （`scripts/go/normalize.go`），并在首次见到新字段集合时打印 `出站 body 顶层字段: …`，便于与内核逐字段对照。
+- **头的生命周期分层**（2026-10-06 真机拦截内核出站请求实测，详见 [`fingerprint-hardening.md`](fingerprint-hardening.md) §8）：
+  - L2 会话：`X-Session-Id` = `X-Teleai-Root-Session-Id`，一个对话一个值；
+  - L3 轮次：`X-Message-Id`（= 本轮 user 消息 id）与 `X-Request-Id`（本轮建一次的 UUIDv7）**都是轮次作用域**，
+    同一用户发送内的多次模型请求（工具循环、重试）两者都不变；换轮两个都换；
+  - L4 每次发送：`X-Superagent-Nonce` / `-Timestamp` / `-Signature` / `X-Teleai-Upstream-Request-Id`。
+  > 修正：早前依据静态分析写的「每次模型 HTTP 请求生成新的 X-Request-Id」与实测不符（实测同轮 3 次请求该头逐字相同）。
+  > 另：本机装了 review-sink，App 的模型流量实际是 `内核 → 127.0.0.1:9923(Node sink) → 云`，云端看到的 TLS 是 Node/OpenSSL；
+  > shim 因此默认跟随同一条本地中继（`TA_RELAY=0` 可关闭）。
+  这 25 个头的**集合**现在由 `scripts/go/wire_test.go` 用假网关逐头锁死，改错会被测出来。
 
 ## 2. 修复前的差异（Node 版 shim）
 

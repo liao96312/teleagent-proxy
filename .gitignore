@@ -2,6 +2,10 @@
 token.key
 session.key
 *.key
+*.key.bak-*
+*.key.bak
+__pycache__/
+*.pyc
 *.exe
 *.log
 *.tmp

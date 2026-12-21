@@ -1,16 +1,30 @@
 // teleagent-shim (Go) — 方案 A：直连云网关，但用与内核**完全相同的 Go 版本**发起请求，
 // 使 TLS ClientHello / HTTP 头顺序 / 传输层行为与 TeleAgent 内核尽可能一致。
 //
+// 指纹分层与作用域纪律见 fingerprint.go（L0 设备 / L1 版本 / L2 会话 / L3 轮次 / L4 请求）；
+// 出站 body 形状归一化见 normalize.go；传输层加固见 transport.go；拒绝分类与停止规则见 upstream_errors.go。
+//
 // 用法:
-//   teleagent-shim.exe                 # 默认 127.0.0.1:8788
+//
+//	teleagent-shim.exe                 # 默认 127.0.0.1:8788
+//
 // 环境变量:
-//   TA_PORT            监听端口 (默认 8788)
-//   TA_AES_KEY         safeStorage AES key(64 hex)；不设则读 token.key
-//   TA_DATA_DIR        TeleAgent 数据目录
-//   TA_ACCOUNT         指定账号目录名
-//   TA_DEVICE_ID / TA_INSTALL_ID
-//   TA_APP_VERSION     默认 2.5.0
-//   TA_SK              通道密钥
+//
+//	TA_PORT            监听端口 (默认 8788)
+//	TA_AES_KEY         safeStorage AES key(64 hex)；不设则读 token.key
+//	TA_DATA_DIR        TeleAgent 数据目录
+//	TA_ACCOUNT         指定账号目录名
+//	TA_DEVICE_ID / TA_INSTALL_ID
+//	TA_APP_VERSION     覆盖 X-App-Version（默认从 <dataDir>/logs/main-<ver>.log 探测，回落 2.5.2）
+//	TA_SK              通道密钥
+//	TA_REAL_SESSION    1/0，是否向内核建真会话（默认 1）
+//	TA_FP_SALT         固定指纹派生盐（默认进程随机，重启换新）
+//	TA_DEBUG           1 = 打印每个请求的作用域（会话/轮次/消息 ID 脱敏）
+//	TA_NORMALIZE_BODY  0 = 关闭出站 body 归一化（键序/角色/别名/图片形状）
+//	TA_MODEL_POLICY    map(默认，非 chat-*/vision-*/image-* 的模型名改写) | passthrough
+//	TA_DEFAULT_MODEL   模型改写目标（默认 chat-pro）
+//	TA_STOP_ON_RISK    0 = 关闭「风控/封禁/版本过低」后的自动停止（默认开）
+//	TA_RISK_COOLDOWN_MIN 停止状态持续分钟数（默认 30）
 package main
 
 import (
@@ -19,7 +33,6 @@ import (
 	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -35,14 +48,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
 const (
-	gatewayURL     = "https://agent.teleai.com.cn/superCowork/sapi/api/v1/chat/completions"
 	signPath       = "/superCowork/sapi/api/v1/chat/completions"
-	imagesURL      = "https://agent.teleai.com.cn/superCowork/sapi/api/v1/images/generations"
 	imagesSignPath = "/superCowork/sapi/api/v1/images/generations"
 	imageModel     = "image-generation-pro"
 	visionModel    = "vision-standard"
@@ -65,15 +75,21 @@ Your output must be:
 - Always output something meaningful, even if the input is minimal.
 </rules>`
 	titleModel = "chat-lite" // 内核 small_model = NewApi/chat-lite
-	scheme         = "superagent-auth-v1"
-	defaultSK      = "sk-qvp4m6h9g20uM6PgYP7E"
-	b62            = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	// defaultAppVersion 探测失败时的回落值（本机实测安装版本，见 docs/local-monitoring.md）。
+	defaultAppVersion = "2.5.2"
+	scheme            = "superagent-auth-v1"
+	defaultSK         = "sk-qvp4m6h9g20uM6PgYP7E"
+	b62               = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 )
 
 var (
-	port       = envInt("TA_PORT", 8788)
+	port = envInt("TA_PORT", 8788)
+	// 网关地址可用 TA_GATEWAY_URL / TA_IMAGES_URL 覆盖（默认官方地址）。
+	// 覆盖用于本地验证：指向假的本地网关，逐个断言出站头（见 scripts/go/wire_test.go）。
+	gatewayURL = envOr("TA_GATEWAY_URL", "https://agent.teleai.com.cn/superCowork/sapi/api/v1/chat/completions")
+	imagesURL  = envOr("TA_IMAGES_URL", "https://agent.teleai.com.cn/superCowork/sapi/api/v1/images/generations")
 	dataDir    = envOr("TA_DATA_DIR", filepath.Join(home(), ".local", "share", "TeleAgent"))
-	appVersion = envOr("TA_APP_VERSION", "2.5.0")
+	appVersion = envOr("TA_APP_VERSION", "") // 空 → detectAppVersion() → defaultAppVersion
 	sk         = envOr("TA_SK", defaultSK)
 	kernelURL  = envOr("TA_KERNEL_URL", "http://127.0.0.1:4397")
 	apiKey     = os.Getenv("TA_API_KEY") // 非空则要求客户端带此 key
@@ -84,7 +100,7 @@ var (
 	cachedTok  string
 	cachedAt   time.Time
 
-	sessionKey  string // 内核本地签名密钥（仅在 TA_REAL_SESSION=1 时需要）
+	sessionKey string // 内核本地签名密钥（仅在 TA_REAL_SESSION=1 时需要）
 	// 默认【开】：向内核建真会话（带小模型生成的标题），对齐正常对话；
 	// 设 TA_REAL_SESSION=0 则纯本地生成精确格式 ID（不依赖 App，但没有标题记录）
 	realSession = os.Getenv("TA_REAL_SESSION") != "0"
@@ -92,8 +108,6 @@ var (
 	//   ① 模型消耗=0（生图不经模型轮次）
 	//   ② 无 security/instruction/review 记录（内核对每个工具调用都会先上报审查）
 	enableTools = os.Getenv("TA_ENABLE_TOOLS") == "1"
-	sessMu      sync.Mutex
-	sessByConv  = map[string]string{} // 对话指纹 -> 内核会话ID
 )
 
 func home() string {
@@ -347,45 +361,15 @@ func createKernelSession(title string) string {
 	return ""
 }
 
-func sha1hex(b []byte) string { s := sha1.Sum(b); return hex.EncodeToString(s[:]) }
-
-// 对话指纹：取第一条 user 消息（跨轮稳定）
-func convKey(msgs []json.RawMessage) string {
-	for _, m := range msgs {
-		var h struct {
-			Role string `json:"role"`
-		}
-		if json.Unmarshal(m, &h) == nil && h.Role == "user" {
-			return sha1hex(m)
-		}
-	}
-	all := make([][]byte, 0, len(msgs))
-	for _, m := range msgs {
-		all = append(all, []byte(m))
-	}
-	return sha1hex(bytes.Join(all, nil))
-}
-
-// 为一个对话拿到（或创建）会话 ID：优先真实内核会话，失败则形状对齐的合成 ID
-func sessionForConv(key, firstUserText string) string {
-	sessMu.Lock()
-	defer sessMu.Unlock()
-	if id, ok := sessByConv[key]; ok {
-		return id
-	}
-	// 先按内核的方式建会话（标题给个占位），随后异步用小模型生成标题再 PATCH，
-	// 这样 X-Session-Id 与标题生成请求用的都是同一个会话。
+// newKernelSession 建立一个会话 ID：优先真实内核会话（带小模型生成的标题），
+// 失败或未开真实会话时回落形状对齐的合成 ID。fp.sessionFor 负责按会话键缓存它。
+func newKernelSession(firstUserText, key string) string {
 	id := createKernelSession("新对话")
 	real := id != ""
 	if !real {
 		id = kernID("ses")
 	}
-	sessByConv[key] = id
-	short := key
-	if len(short) > 8 {
-		short = short[:8]
-	}
-	log.Printf("[go-shim] new session for conversation %s -> %s (real=%v)", short, id, real)
+	log.Printf("[go-shim] new session for conversation %s -> %s (real=%v)", maskID(key), id, real)
 	if real && firstUserText != "" {
 		go func(sid, txt string) {
 			if t := genTitle(txt, sid); t != "" {
@@ -436,24 +420,6 @@ func messagesOf(body []byte) []json.RawMessage {
 	}
 	_ = json.Unmarshal(body, &r)
 	return r.Messages
-}
-
-// 聊天：按 messages 的第一个 user 消息做对话指纹
-func sessionForChat(body []byte) string {
-	msgs := messagesOf(body)
-	return sessionForConv(convKey(msgs), firstUserText(msgs))
-}
-
-// 生图：用 prompt 做指纹
-func sessionForImages(body []byte) string {
-	var r struct {
-		Prompt string `json:"prompt"`
-	}
-	_ = json.Unmarshal(body, &r)
-	if r.Prompt == "" {
-		return sessionForConv(sha1hex([]byte("images")), "")
-	}
-	return sessionForConv(sha1hex([]byte(r.Prompt)), r.Prompt)
 }
 
 // 判断聊天请求里是否带了图片（带了就走 tool_call，与内核的 image_understanding 一致）
@@ -517,6 +483,9 @@ func getToken(force bool) (string, error) {
 	return t, nil
 }
 
+// readToken 是 gwSend 取 token 的唯一入口（测试可替换，用来锁住「只有 token 真的变了才重发」）。
+var readToken = func(force bool) (string, error) { return getToken(force) }
+
 // ---------- 签名 ----------
 func sign(token, method, path string, ts int64, nonce string, body []byte) string {
 	// K = JWT 的第三段
@@ -547,13 +516,15 @@ func sign(token, method, path string, ts int64, nonce string, body []byte) strin
 // ---------- ID（精确复刻内核算法） ----------
 //
 // 实测（10 个样本完全吻合）：
-//   ses 的 12 位 hex 值 = ~((ms << 12) | 1) & 0xFFFFFFFFFFFF
-//   即 v + (ms<<12) ≡ 2^48 - 2  (mod 2^48)，低 12 位固定 0xFFE
-//   后面跟 14 位 base62 随机串
+//
+//	ses 的 12 位 hex 值 = ~((ms << 12) | 1) & 0xFFFFFFFFFFFF
+//	即 v + (ms<<12) ≡ 2^48 - 2  (mod 2^48)，低 12 位固定 0xFFE
+//	后面跟 14 位 base62 随机串
 //
 // 实测样本：
-//   ms=1789182790685 -> f6c6533e2ffe
-//   ms=1789182796073 -> f6c651ed6ffe
+//
+//	ms=1789182790685 -> f6c6533e2ffe
+//	ms=1789182796073 -> f6c651ed6ffe
 func randBase62(n int) string {
 	sb := make([]byte, n)
 	for i := range sb {
@@ -566,6 +537,7 @@ func randBase62(n int) string {
 	}
 	return string(sb)
 }
+
 // 用内核小模型（chat-lite）生成标题，模拟内核标题生成行为，
 // 避免出现写死的 "pi" 这种一看就不是正常对话的标题。
 // 失败返回 ""（调用方会用兜底标题）。
@@ -589,7 +561,8 @@ func genTitle(firstUserText, sessionID string) string {
 		sessionID = kernID("ses")
 	}
 	o := gwOpts{url: gatewayURL, signPath: signPath, runUnit: "agent_loop", ua: "super-agent/1.0", chat: true}
-	resp, err := gwSend(o, sessionID, payload)
+	// 标题请求是独立的一次逻辑请求：会话沿用被建会话的 ID，消息 ID 本请求新建。
+	resp, err := gwSend(o, gwScope{sessionID: sessionID, messageID: kernID("msg")}, payload)
 	if err != nil {
 		return ""
 	}
@@ -651,7 +624,7 @@ func kernIDAt(prefix string, ms uint64) string {
 	var v uint64
 	if prefix == "ses" {
 		// 会话：取反，随时间**递减**。实测 10 样本精确命中。
-		v = (^(ms << 12 | 1)) & 0xFFFFFFFFFFFF
+		v = (^(ms<<12 | 1)) & 0xFFFFFFFFFFFF
 	} else {
 		// 消息：不取反，随时间**递增**，低 12 位固定 0x001。
 		// 实测配对样本：ses=f6ca966ecffe 对的 msg=0935699b5001，
@@ -678,11 +651,12 @@ func uuidv7() string {
 }
 
 // ---------- 转发 ----------
-var client = &http.Client{} // 默认 Transport：与内核同样的 Go net/http + crypto/tls
+var client = &http.Client{Transport: newTransport()} // 与内核同源的 Go net/http + crypto/tls（超时参数见 transport.go）
 
 // 网关请求模板：不同端点要的头不完全一样
-//   chat=true  → 聊天那套（带 Authorization/Accept/Cache-Control/Connection + super-agent UA）
-//   chat=false → 工具调用那套（images 端点：不带上面那几个头，UA 用 Go 默认）
+//
+//	chat=true  → 聊天那套（带 Authorization/Accept/Cache-Control/Connection + super-agent UA）
+//	chat=false → 工具调用那套（images 端点：不带上面那几个头，UA 用 Go 默认）
 type gwOpts struct {
 	url      string
 	signPath string
@@ -691,7 +665,7 @@ type gwOpts struct {
 	chat     bool
 }
 
-func gwDo(tok string, o gwOpts, sesID string, body []byte) (*http.Response, error) {
+func gwDo(tok string, o gwOpts, sc gwScope, body []byte) (*http.Response, error) {
 	ts := time.Now().Unix()
 	nonce := uuid4()
 	sig := sign(tok, "POST", o.signPath, ts, nonce, body)
@@ -705,10 +679,14 @@ func gwDo(tok string, o gwOpts, sesID string, body []byte) (*http.Response, erro
 		h.Set("User-Agent", o.ua)
 	}
 	h.Set("X-App-Version", appVersion)
-	h.Set("X-Message-Id", kernID("msg"))
-	h.Set("X-Request-Id", uuidv7())
+	// L3 轮次层：同一轮内所有请求（含工具循环、重试、换 token 重发）复用同两个 ID。
+	// 真机实测：X-Message-Id 与 X-Request-Id 都是轮次作用域，换轮才换。
+	h.Set("X-Message-Id", sc.messageID)
+	h.Set("X-Request-Id", sc.requestID)
+	// L4 每次 HTTP 发送都会变的字段：nonce / 时间戳 / upstream request id / 签名。
 	h.Set("X-Route-Target", "ops-gateway")
-	h.Set("X-Session-Id", sesID)
+	// L2 会话层：一个对话一个会话 ID（X-Session-Id 与 Root-Session-Id 必须同值）。
+	h.Set("X-Session-Id", sc.sessionID)
 	h.Set("X-Superagent-Device-Id", deviceID)
 	h.Set("X-Superagent-Install-Id", installID)
 	h.Set("X-Superagent-Nonce", nonce)
@@ -716,7 +694,7 @@ func gwDo(tok string, o gwOpts, sesID string, body []byte) (*http.Response, erro
 	h.Set("X-Superagent-Signature", sig)
 	h.Set("X-Superagent-Timestamp", strconv.FormatInt(ts, 10))
 	h.Set("X-Teleai-Client-Type", "desktop")
-	h.Set("X-Teleai-Root-Session-Id", sesID)
+	h.Set("X-Teleai-Root-Session-Id", sc.sessionID)
 	h.Set("X-Teleai-Run-Unit-Type", o.runUnit)
 	h.Set("X-Teleai-Upstream-Request-Id", uuid4())
 	h.Set("X-Token", tok)
@@ -729,21 +707,64 @@ func gwDo(tok string, o gwOpts, sesID string, body []byte) (*http.Response, erro
 	return client.Do(req)
 }
 
-// 统一发送 + 401/403 自动重取 token 重试一次
-func gwSend(o gwOpts, sesID string, body []byte) (*http.Response, error) {
-	token, err := getToken(false)
+// 统一发送 + 有纪律的重发（见 upstream_errors.go：只有签名/令牌类 401 才允许一次重发，
+// 且必须是 token 文件真的给出了不同的 token；风控/封禁/版本过低直接进入停止状态）。
+func gwSend(o gwOpts, sc gwScope, body []byte) (*http.Response, error) {
+	if stopOnRiskEnabled() {
+		if stopped, reason := accountStop.tripped(); stopped {
+			return nil, fmt.Errorf("上游已拒绝，处于停止状态：%s（TA_STOP_ON_RISK=0 可关闭该保护）", reason)
+		}
+	}
+	token, err := readToken(false)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := gwDo(token, o, sesID, body)
-	if err == nil && (resp.StatusCode == 401 || resp.StatusCode == 403) {
-		resp.Body.Close()
-		if t2, e2 := getToken(true); e2 == nil {
-			resp, err = gwDo(t2, o, sesID, body)
+	for attempt := 0; ; attempt++ {
+		resp, err := gwDo(token, o, sc, body)
+		if err != nil {
+			closeIdleConnections(client.Transport) // 半死连接可能还留在空闲池里
+			return nil, err
 		}
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return resp, nil
+		}
+		// 非 2xx：预读有界前缀做分类，再把「前缀 + 剩余」原样交给调用方（错误体一字不丢）。
+		prefix, rest := peekBody(resp.Body, peekLimit)
+		resp.Body = &readCloser{r: rest, c: resp.Body}
+		class, code := classifyGateway(resp.StatusCode, prefix)
+		switch {
+		case class == classStopped:
+			noteStop(code)
+			return resp, nil
+		case resp.StatusCode == http.StatusTooManyRequests:
+			log.Printf("[go-shim] 上游 429（Retry-After=%q），shim 不自动重试", resp.Header.Get("Retry-After"))
+			return resp, nil
+		case class != classSignature || attempt > 0:
+			// 非签名类错误，或已经是第二次尝试：原样上报，不再折腾上游。
+			return resp, nil
+		}
+		// 签名/令牌类：重读 token，只有真拿到了不同的 token 才重发一次（同一个轮次作用域）。
+		t2, e2 := readToken(true)
+		if e2 != nil || t2 == token {
+			if code != "" {
+				log.Printf("[go-shim] 401/403（code=%s）：token 未变化，不重发。%s", code, codeReason(code))
+			}
+			return resp, nil
+		}
+		resp.Body.Close()
+		log.Printf("[go-shim] 401/403：token 已更新，重发一次（同一 Message ID=%s）", maskID(sc.messageID))
+		token = t2
 	}
-	return resp, err
 }
+
+// readCloser 把「前缀 reader + 原 body」重新包成 ReadCloser（关闭时关原 body）。
+type readCloser struct {
+	r io.Reader
+	c io.Closer
+}
+
+func (rc *readCloser) Read(p []byte) (int, error) { return rc.r.Read(p) }
+func (rc *readCloser) Close() error               { return rc.c.Close() }
 
 // 把上游响应（有可能是 SSE）原样回给客户端
 func pipeBack(w http.ResponseWriter, resp *http.Response, defCT string) {
@@ -792,7 +813,8 @@ func rewriteForVision(body []byte) []byte {
 }
 
 // 聊天（带图自动切 tool_call + 视觉模型，与内核 image_understanding 一致）
-func forwardChat(body []byte, w http.ResponseWriter) {
+func forwardChat(r *http.Request, body []byte, w http.ResponseWriter) {
+	body = normalizeChatBody(body)
 	runUnit := "agent_loop"
 	if hasImageContent(body) {
 		if !enableTools {
@@ -806,7 +828,7 @@ func forwardChat(body []byte, w http.ResponseWriter) {
 		log.Printf("[go-shim] 检测到图片输入 -> model=%s, X-Teleai-Run-Unit-Type=tool_call", visionModel)
 	}
 	o := gwOpts{url: gatewayURL, signPath: signPath, runUnit: runUnit, ua: "super-agent/1.0", chat: true}
-	resp, err := gwSend(o, sessionForChat(body), body)
+	resp, err := gwSend(o, scopeForChat(r.Header, body), body)
 	if err != nil {
 		serveErr(w, 502, err.Error())
 		return
@@ -815,7 +837,7 @@ func forwardChat(body []byte, w http.ResponseWriter) {
 }
 
 // 生图 / 图生图：转发到平台 /images/generations
-func forwardImages(body []byte, w http.ResponseWriter) {
+func forwardImages(r *http.Request, body []byte, w http.ResponseWriter) {
 	if !enableTools {
 		serveErr(w, 403, "生图已暂时关闭：直连 /images/generations 会在平台留下"+
 			"「模型消耗=0 + 无 security/instruction/review」的记录，是明显的非 agent 调用。"+
@@ -855,7 +877,7 @@ func forwardImages(body []byte, w http.ResponseWriter) {
 		return
 	}
 	o := gwOpts{url: imagesURL, signPath: imagesSignPath, runUnit: "tool_call", ua: "", chat: false}
-	resp, err := gwSend(o, sessionForImages(out), out)
+	resp, err := gwSend(o, scopeForImages(r.Header, out), out)
 	if err != nil {
 		serveErr(w, 502, err.Error())
 		return
@@ -878,16 +900,8 @@ func serveErr(w http.ResponseWriter, code int, msg string) {
 	json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": msg}})
 }
 
-func main() {
-	account = findAccount()
-	loadDeviceMeta()
-	if err := loadAESKey(); err != nil {
-		log.Printf("[warn] %v", err)
-	}
-	sessionKey = ""
-	if realSession {
-		sessionKey = loadSessionKey()
-	}
+// buildMux 组装路由（从 main 抽出，便于集成测试直接驱动同一套处理器）。
+func buildMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	// 可选的本地 key 校验（设了 TA_API_KEY 才开）
 	authOK := func(w http.ResponseWriter, r *http.Request) bool {
@@ -921,7 +935,7 @@ func main() {
 			serveErr(w, 400, err.Error())
 			return
 		}
-		forwardChat(body, w)
+		forwardChat(r, body, w)
 	})
 	// 生图 / 图生图（兼容 OpenAI 图片接口）
 	mux.HandleFunc("/v1/images/generations", func(w http.ResponseWriter, r *http.Request) {
@@ -933,11 +947,61 @@ func main() {
 			serveErr(w, 400, err.Error())
 			return
 		}
-		forwardImages(body, w)
+		forwardImages(r, body, w)
 	})
+	return mux
+}
+
+func main() {
+	account = findAccount()
+	loadDeviceMeta()
+	// App 当前真实出站路径：若 internal-debug.yaml 把 llmBaseUrl 指到了本机在听的中继服务，
+	// 就跟着走同一条路（云端看到的 TLS/头与 App 完全一致）。TA_GATEWAY_URL / TA_RELAY=0 可覆盖。
+	relayed := false
+	if os.Getenv("TA_GATEWAY_URL") == "" && relayEnabled() {
+		if base, ok := detectAppRelay(dataDir); ok {
+			gatewayURL = base + "/api/v1/chat/completions"
+			imagesURL = base + "/api/v1/images/generations"
+			relayed = true
+		}
+	}
+	// L1 版本层：X-App-Version 必须是当前安装版本（旧代码写死 2.5.0，装机 2.5.2 时是硬指纹差异）。
+	if appVersion == "" {
+		if v := detectAppVersion(dataDir); v != "" {
+			appVersion = v
+			log.Printf("[go-shim] X-App-Version 自日志探测: %s", appVersion)
+		} else {
+			appVersion = defaultAppVersion
+			log.Printf("[go-shim] [warn] 无法探测 App 版本，回落 X-App-Version=%s（可用 TA_APP_VERSION 覆盖）", appVersion)
+		}
+	}
+	if err := loadAESKey(); err != nil {
+		log.Printf("[warn] %v", err)
+	}
+	sessionKey = ""
+	if realSession {
+		sessionKey = loadSessionKey()
+	}
+	mux := buildMux() // 路由构造见 buildMux()（便于集成测试直接驱动）
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	log.Printf("[go-shim] listening on http://%s/v1", addr)
 	log.Printf("[go-shim] account=%s deviceId=%s installId=%s", account, deviceID, installID)
+	// 指纹分层快照：L0 设备 / L1 版本 / L2 会话 / L3 轮次 / L4 请求（详见 fingerprint.go）。
+	log.Printf("[go-shim] 指纹 L0 device/install: %s / %s", maskID(deviceID), maskID(installID))
+	log.Printf("[go-shim] 指纹 L1 X-App-Version: %s", appVersion)
+	log.Printf("[go-shim] 指纹 L2/L3: 会话=%s，轮次=%s（客户端头 %s / %s 优先；TA_DEBUG=1 打印每请求作用域）",
+		"客户端声明>body.conversation_id>盐派生", "body 最后一条 user 消息派生", hdrTASession, hdrTATurn)
+	log.Printf("[go-shim] 指纹 L3 轮次: X-Message-Id 与 X-Request-Id 都是轮次作用域（实测：同一用户发送内含工具循环/重试均不变，换轮才换）")
+	log.Printf("[go-shim] 指纹 L4 每次发送: X-Superagent-Nonce/-Timestamp/-Signature 与 X-Teleai-Upstream-Request-Id")
+	if relayed {
+		log.Printf("[go-shim] 出站路径: 与 App 同一条本地中继（%s）—— 云端看到的 TLS/头与 App 一致", gatewayURL)
+	} else {
+		log.Printf("[go-shim] 出站路径: 直连云网关（%s）；若 App 当前走本地中继，可用 TA_RELAY=1 跟随", gatewayURL)
+	}
+	log.Printf("[go-shim] body 归一化: %s（键序对齐内核 json.Marshal；TA_NORMALIZE_BODY=0 关闭）",
+		map[bool]string{true: "开", false: "关"}[bodyNormalizeEnabled()])
+	log.Printf("[go-shim] 模型名策略: %s（默认目标 %s）", normalizePolicy(), defaultModelName())
+	log.Printf("[go-shim] 风险停止: %s", map[bool]string{true: "开（40105/40109/40301 后本地停止，不再轰上游）", false: "关（TA_STOP_ON_RISK=0）"}[stopOnRiskEnabled()])
 	log.Printf("[go-shim] 生图/视觉（工具型能力）: %s", map[bool]string{true: "开（TA_ENABLE_TOOLS=1，有风控风险）", false: "关（默认，纯聊天不受影响）"}[enableTools])
 	if apiKey != "" {
 		log.Printf("[go-shim] apiKey 校验: 开（TA_API_KEY）")
