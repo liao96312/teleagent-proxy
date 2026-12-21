@@ -291,6 +291,9 @@ node --experimental-strip-types scripts/pi/test-teleagent-fingerprint.mjs
 # 一次性 / 每次开机：从 TeleAgent 进程取本地会话密钥
 teleagent\runtimes\python\python.exe scripts\get-session-key.py
 
+# 或双击（内部自动调用 get-session-key.py）
+scripts\setup.cmd
+
 # 启动方案 B shim（可双击）
 scripts\start-local-shim.cmd
 
@@ -310,11 +313,10 @@ TeleAgent 进程内跑着一个**本地 HTTP server**（Go 写的 `hertz` 框架
 所以：**我们只要冒充 App 前端，往 `127.0.0.1:4397` 发本地请求，出站就完全由 App 发出。**
 
 ### 3.2 需要什么
-1. **本地会话密钥 `sessionKey`**（32 字节）
-   - App 启动时由前端 `randomBytes(32)` 生成，通过**子进程环境变量** `SUPER_AGENT_LOCAL_SESSION_KEY` 传给内核；每次启动都变。
-   - 获取办法（二选一）：
-     - **(a) 读内核进程内存**：搜 `SUPER_AGENT_LOCAL_SESSION_KEY` 或直接定位 AUTH_STATE 解密密钥（需要先解出 AUTH_STATE 结构，见下）。
-     - **(b) 读前端进程内存/日志**：Electron 渲染进程里持有同一密钥。
+1. **本地会话密钥 `sessionKey`**（32 字节，base64url）
+   - TeleAgent v3.2.0+ **不再把 `sessionKey` 放进子进程环境变量** `SUPER_AGENT_LOCAL_SESSION_KEY`，而是经 **stdin**（4 字节长度头 + JSON）交给 Go 内核；OS 环境块里已找不到 `SUPER_AGENT_LOCAL_SESSION_KEY=` 这条记录。
+   - 取法：**读内核进程内存的 Go `map[string]string`**：找到键字符串 `SUPER_AGENT_LOCAL_SESSION_KEY`（长度 29）的 string-header 指针，再读 bucket 里紧邻的 value string-header（长度 43），解出 base64url 密钥。具体见 [`docs/signature-algorithms.md`](docs/signature-algorithms.md#2-本地-signature-app本地server) 与 [`docs/scheme-a-alignment-plan-2026-09-17.md`](docs/scheme-a-alignment-plan-2026-09-17.md)。
+   - 脚本 [`scripts/get-session-key.py`](scripts/get-session-key.py）已按上述逻辑实现：先扫环境块（兼容旧版），找不到再扫 Go map，并自动把结果写入同目录 `session.key` 与 `~/.pi/agent/teleagent-session.key`（后者在 qoder-ta.mjs 的读取顺序里更靠前）。
 2. **本地签名算法**（已逆向，见 [`docs/signature-algorithms.md`](docs/signature-algorithms.md#2-本地-signature-app本地server)）：
    ```
    X-SA-Signature = base64url( HMAC-SHA256( sessionKey,
@@ -751,7 +753,7 @@ Go 版启动日志长这样：
 | 文件 | 内容 |
 |---|---|
 | `scripts/teleagent-local-shim.js` | 实现（本地签名 + 会话映射 + SSE 模拟） |
-| `scripts/get-session-key.py` | 从 TeleAgent 进程内存取 `SUPER_AGENT_LOCAL_SESSION_KEY` → `session.key` |
+| `scripts/get-session-key.py` | 扫内存（环境块兼容旧版；Go map 适配 v3.2.0+）取 `sessionKey` → `session.key` + `~/.pi/agent/teleagent-session.key` |
 | `scripts/kernel-probe.js` | 带本地签名探测内核接口（调试用） |
 | `scripts/start-local-shim.cmd` | 启动方案 B（先取密钥再起 shim） |
 | `scripts/pi/teleagent-subagent.ts` | **pi 内核子代理扩展**（方案 B 推荐用法：并发扇出 + 防孤儿 + 自动放行），见 [`docs/pi-subagent.md`](docs/pi-subagent.md) |
